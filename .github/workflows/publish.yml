@@ -12,6 +12,15 @@ on:
         required: false
         type: boolean
         default: true
+      tag_latest:
+        description: "Tag as SDKman 'latest' (auto: if major version >= current 'latest' holder)"
+        required: false
+        type: choice
+        options:
+          - auto
+          - "true"
+          - "false"
+        default: auto
   push:
     branches:
       - main
@@ -34,10 +43,21 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             VERSION="${{ inputs.maven_version }}"
             MAKE_DEFAULT="${{ inputs.make_default }}"
+            TAG_LATEST="${{ inputs.tag_latest }}"
           else
             VERSION=$(jq -r '.version' versions/maven.json)
             MAKE_DEFAULT=$(jq -r '.make_default' versions/maven.json)
+            TAG_LATEST=$(jq -r '.tag_latest // "auto"' versions/maven.json)
           fi
+          TAG_LATEST="${TAG_LATEST//$'\n'/}"
+          TAG_LATEST="${TAG_LATEST//$'\r'/}"
+          case "$TAG_LATEST" in
+            auto|true|false) ;;
+            *)
+              echo "::error::Invalid tag_latest '${TAG_LATEST}' — expected auto, true or false"
+              exit 1
+              ;;
+          esac
           if [ -z "$VERSION" ] || [ "$VERSION" = "null" ]; then
             echo "::warning::No version specified in versions/maven.json — skipping publish"
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -51,8 +71,9 @@ jobs:
             echo "skip=false"
             echo "maven_version=${VERSION}"
             echo "make_default=${MAKE_DEFAULT}"
+            echo "tag_latest=${TAG_LATEST}"
           } >> "$GITHUB_OUTPUT"
-          echo "Version: ${VERSION}, make_default: ${MAKE_DEFAULT}"
+          echo "Version: ${VERSION}, make_default: ${MAKE_DEFAULT}, tag_latest: ${TAG_LATEST}"
 
       - name: Validate version format
         if: steps.config.outputs.skip != 'true'
@@ -83,21 +104,63 @@ jobs:
             exit 1
           fi
 
+      - name: Fetch SHA-512 checksum
+        if: steps.config.outputs.skip != 'true'
+        id: checksum
+        run: |
+          URL="${{ steps.url.outputs.download_url }}.sha512"
+          SHA512=$(curl --fail --silent --show-error "$URL" | awk '{print $1}' | tr -d '\r\n')
+          if ! echo "$SHA512" | grep -qE '^[0-9a-f]{128}$'; then
+            echo "::error::Invalid or missing SHA-512 checksum at ${URL}"
+            exit 1
+          fi
+          echo "sha512=${SHA512}" >> "$GITHUB_OUTPUT"
+          echo "SHA-512: ${SHA512}"
+
+      - name: Determine tags
+        if: steps.config.outputs.skip != 'true'
+        id: tags
+        env:
+          BACKEND: ${{ vars.SDKMAN_BACKEND || 'https://state.sdkman.io' }}
+        run: |
+          # "stable" makes the version the SDKMAN default.
+          # "latest" marks the newest release (pre-releases included), i.e. it belongs
+          # to the highest major line: Maven 3.x patches must not take it from 4.x.
+          VERSION="${{ steps.config.outputs.maven_version }}"
+          TAG_LATEST="${{ steps.config.outputs.tag_latest }}"
+          if [ "$TAG_LATEST" = "auto" ]; then
+            HOLDER=$(curl --fail --silent --show-error "${BACKEND%/}/versions/maven" \
+              | jq -r '[.[] | select(.tags | index("latest")) | .version] | first // empty')
+            if [ -z "$HOLDER" ] || [ "${VERSION%%.*}" -ge "${HOLDER%%.*}" ]; then
+              TAG_LATEST=true
+            else
+              TAG_LATEST=false
+            fi
+            echo "Current 'latest' holder: ${HOLDER:-none} → tag_latest=${TAG_LATEST}"
+          fi
+          TAGS=()
+          if [ "${{ steps.config.outputs.make_default }}" = "true" ]; then
+            TAGS+=(stable)
+          fi
+          if [ "$TAG_LATEST" = "true" ]; then
+            TAGS+=(latest)
+          fi
+          TAGS_CSV=$(IFS=,; echo "${TAGS[*]}")
+          if [ -z "$TAGS_CSV" ]; then
+            echo "::warning::No tags for ${VERSION} — existing tags of this version are kept"
+          fi
+          echo "tags=${TAGS_CSV}" >> "$GITHUB_OUTPUT"
+          echo "Tags: ${TAGS_CSV:-<none>}"
+
       - name: Release to SDKman
         if: steps.config.outputs.skip != 'true'
-        uses: sdkman/sdkman-release-action@f93e93c50d5c60902d0bf87b58aaa58c027094da # main
+        uses: sdkman/sdkman-release-action@92ab12086a18d531353f9a032eca59a8f9f7d161 # v1.0.0
         with:
-          consumer-key: '${{ secrets.SDKMAN_CONSUMER_KEY }}'
-          consumer-token: '${{ secrets.SDKMAN_CONSUMER_TOKEN }}'
+          email: '${{ secrets.SDKMAN_EMAIL }}'
+          password: '${{ secrets.SDKMAN_PASSWORD }}'
           candidate: 'maven'
           version: '${{ steps.config.outputs.maven_version }}'
           url: '${{ steps.url.outputs.download_url }}'
-
-      - name: Set as SDKman default
-        if: ${{ steps.config.outputs.skip != 'true' && steps.config.outputs.make_default == 'true' }}
-        uses: sdkman/sdkman-default-action@38ca710dbacfada85ccfb609953e4c92a717e557 # main
-        with:
-          CONSUMER-KEY: '${{ secrets.SDKMAN_CONSUMER_KEY }}'
-          CONSUMER-TOKEN: '${{ secrets.SDKMAN_CONSUMER_TOKEN }}'
-          CANDIDATE: 'maven'
-          VERSION: '${{ steps.config.outputs.maven_version }}'
+          checksum-sha-512: '${{ steps.checksum.outputs.sha512 }}'
+          tags: '${{ steps.tags.outputs.tags }}'
+          backend: '${{ vars.SDKMAN_BACKEND || ''https://state.sdkman.io'' }}'
